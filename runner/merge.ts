@@ -6,22 +6,36 @@
 //
 // Datenbankzugang: Login-Rolle factory_migrator, die nur drei Funktionen im Schema factory_ops aufrufen darf
 // (apply_migration, applied, dry_run). Verbindung aus autoMerge.dbEnv (Standard /etc/software-factory/testdb.env).
+//
+// Zwei Arten von Migrationen:
+// - "drizzle" (Standard): drizzle/migrations/NNNN_name.sql mit meta/_journal.json und Snapshots, Buchführung über Hashes
+// - "numbered": supabase/migrations/NNN_name.sql ohne Journal, Buchführung über den Namen (applied() liefert tag)
 
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 
+export type MigrationStyle = "drizzle" | "numbered";
+
 export type AutoMergeConfig = {
   enabled: boolean;
   /** GitHub-Logins, die sensible PRs freigeben dürfen. Einer reicht. Standard: allowedUsers */
   approvers?: string[];
-  /** Datei mit TEST_DB_URL (Rolle factory_migrator) */
+  /** Datei mit TEST_DB_URL (Rolle factory_migrator), optional TEST_DB_CONTAINER (Host der URL = IP dieses Containers) */
   dbEnv?: string;
-  /** Ab dieser Migrationsnummer führt TEST Buch in drizzle.__drizzle_migrations */
+  /** Ab dieser Migrationsnummer gleicht die Factory TEST mit main ab */
   trackedFrom?: number;
   /** Modell für den Sicherheitsreview im Graubereich */
   reviewModel?: string;
   migrationDir?: string;
+  /** Art der Migrationen, Standard "drizzle" */
+  migrationStyle?: MigrationStyle;
+  /** Weitere Pfade (Präfix), deren Änderung immer eine Freigabe braucht, z. B. Live-Deploy-Skripte */
+  humanPaths?: string[];
+  /** Wo TEST Buch führt (nur für Meldungen) */
+  ledger?: string;
+  /** Satz über die App für den Sicherheitsreview (Mandanten, Rollen) */
+  reviewContext?: string;
 };
 
 type Cfg = { dataDir: string; allowedUsers?: string[]; maxReworks: number; autoMerge?: AutoMergeConfig };
@@ -47,7 +61,10 @@ export type Ctx = {
   hasOpenRequest: (issue: Issue) => boolean;
 };
 
-const migDirOf = (cfg: Cfg) => (cfg.autoMerge?.migrationDir ?? "drizzle/migrations").replace(/\/$/, "");
+const styleOf = (cfg: Cfg): MigrationStyle => cfg.autoMerge?.migrationStyle ?? "drizzle";
+const migDirOf = (cfg: Cfg) => (cfg.autoMerge?.migrationDir ?? (styleOf(cfg) === "numbered" ? "supabase/migrations" : "drizzle/migrations")).replace(/\/$/, "");
+const ledgerOf = (cfg: Cfg) => cfg.autoMerge?.ledger ?? (styleOf(cfg) === "numbered" ? "public._ccf_migrations" : "drizzle.__drizzle_migrations");
+const MIG_FILE = /^(\d+)_[^/]+\.sql$/;
 export const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 const pausedFile = (cfg: Cfg) => join(cfg.dataDir, "merge-paused");
 const stateFile = (cfg: Cfg) => join(cfg.dataDir, "merge", "state.json");
@@ -121,11 +138,15 @@ const HUMAN_PATHS = /^(\.factory\/|\.github\/|AGENTS\.md$|CLAUDE\.md$|drizzle\.c
 const GRAY_PATHS = /(^|\/)supabase\/functions\/|auth|polic|permission|rls|role|admin|security|service[-_]?role/i;
 const GRAY_CODE = /service_role|SERVICE_ROLE_KEY|supabaseAdmin|auth\.admin|security\s+definer/i;
 
-/** Einstufung eines PRs. `sqlByPath`: voller Inhalt der neuen Migrationen. */
-export function classify(files: PrFile[], sqlByPath: Record<string, string>, migDir = "drizzle/migrations"): { level: Level; reasons: string[] } {
+/** Einstufung eines PRs. `sqlByPath`: voller Inhalt der neuen Migrationen. `humanPaths`: weitere Präfixe, die immer eine Freigabe brauchen. */
+export function classify(files: PrFile[], sqlByPath: Record<string, string>, migDir = "drizzle/migrations", humanPaths: string[] = []): { level: Level; reasons: string[] } {
   const human: string[] = [];
   const gray: string[] = [];
   for (const f of files) {
+    if (humanPaths.some((p) => f.filename === p || f.filename.startsWith(p.endsWith("/") ? p : p + "/"))) {
+      human.push(`ändert ${f.filename} (Live-Deploy oder Werkzeuge außerhalb der Factory)`);
+      continue;
+    }
     const inMig = f.filename.startsWith(migDir + "/");
     if (inMig && f.filename.endsWith(".sql")) {
       if (f.status !== "added") { human.push(`ändert oder entfernt die bestehende Migration ${f.filename}`); continue; }
@@ -186,7 +207,7 @@ export function prFingerprint(diff: string, migDir = "drizzle/migrations"): stri
     if (m) {
       const path = m[2];
       const skip = path === INDEX_PATH || path.startsWith(`${migDir}/meta/`);
-      cur = skip ? null : [`F ${path.startsWith(migDir + "/") ? path.replace(/\/\d{4}_/, "/") : path}`];
+      cur = skip ? null : [`F ${path.startsWith(migDir + "/") ? path.replace(/\/\d+_/, "/") : path}`];
       if (cur) files.push(cur);
       continue;
     }
@@ -200,7 +221,7 @@ export function prFingerprint(diff: string, migDir = "drizzle/migrations"): stri
 // ---------- features/INDEX.md ----------
 
 export const INDEX_PATH = "features/INDEX.md";
-const indexKey = (l: string) => l.match(/^\|\s*((?:FEAT|BUG|TASK|PROJ)-\d+)\s*\|/)?.[1] ?? null;
+const indexKey = (l: string) => l.match(/^\|\s*([A-Z]{2,}-\d+)\s*\|/)?.[1] ?? null;
 
 /**
  * Löst einen Konflikt in features/INDEX.md: Der Stand von main gilt, die Zeilen, die der PR geändert oder neu
@@ -246,6 +267,20 @@ export function renumber(main: Journal, pr: Journal | null, migs: PrMigration[])
   return { journal, migrations: out, changed: out.some((o) => o.from !== o.tag) };
 }
 
+/** Nummerierte Migrationen ohne Journal (supabase/migrations/NNN_name.sql): neue Migrationen des PRs hinter die
+ *  höchste Nummer von main setzen. Stellenzahl wie auf main (mindestens 3). */
+export function renumberNumbered(mainTags: string[], migs: { tag: string; sql: string }[]) {
+  const nums = mainTags.map((t) => Number(t.match(/^\d+/)?.[0] ?? -1));
+  const width = Math.max(3, ...mainTags.map((t) => t.match(/^\d+/)?.[0].length ?? 0));
+  let next = Math.max(0, ...nums) + 1;
+  const out: { from: string; tag: string; sql: string; snapshot: null; when: number }[] = [];
+  for (const m of [...migs].sort((a, b) => Number(a.tag.match(/^\d+/)![0]) - Number(b.tag.match(/^\d+/)![0]) || a.tag.localeCompare(b.tag))) {
+    out.push({ from: m.tag, tag: `${String(next).padStart(width, "0")}_${m.tag.replace(/^\d+_/, "")}`, sql: m.sql, snapshot: null, when: 0 });
+    next++;
+  }
+  return { migrations: out, changed: out.some((o) => o.from !== o.tag) };
+}
+
 // ---------- Zustand ----------
 
 type PrState = { sha: string; level: Level; reasons: string[]; verdict?: "sicher" | "menschen"; why?: string; asked?: boolean; retryAt?: number };
@@ -268,13 +303,37 @@ function pause(ctx: Ctx, cfg: Cfg, repo: string, reason: string) {
 
 async function withDb<T>(cfg: Cfg, fn: (sql: any) => Promise<T>): Promise<T> {
   const env = readFileSync(cfg.autoMerge?.dbEnv ?? "/etc/software-factory/testdb.env", "utf8");
-  const url = env.match(/^TEST_DB_URL=(.*)$/m)?.[1]?.trim();
+  let url = env.match(/^TEST_DB_URL=(.*)$/m)?.[1]?.trim();
   if (!url) throw new Error("TEST_DB_URL fehlt");
+  // Datenbank im Docker-Netz ohne veröffentlichten Port: Host der URL durch die aktuelle IP des Containers ersetzen
+  const container = env.match(/^TEST_DB_CONTAINER=(.*)$/m)?.[1]?.trim();
+  if (container) {
+    const p = Bun.spawnSync(["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", container]);
+    const ip = p.stdout.toString().trim().split(/\s+/)[0];
+    if (p.exitCode !== 0 || !ip) throw new Error(`Container ${container} nicht gefunden`);
+    url = withHost(url, ip);
+  }
   const { SQL } = await import("bun");
   const sql = new SQL(url, { max: 1, idleTimeout: 5, connectionTimeout: 15 }); // Rolle factory_migrator hat ein Verbindungslimit von 3
   try { return await fn(sql); } finally { await sql.close(); }
 }
-const appliedHashes = (cfg: Cfg) => withDb(cfg, async (sql) => new Set<string>((await sql`select hash from factory_ops.applied()`).map((r: any) => r.hash)));
+/** Ersetzt den Host einer Postgres-URL (Zugangsdaten und Rest bleiben). */
+export function withHost(url: string, host: string): string {
+  return url.replace(/^(postgres(?:ql)?:\/\/(?:[^@/]*@)?)([^:/?]+)/, `$1${host}`);
+}
+/** Was TEST schon hat: Hashes (drizzle) oder Namen ohne .sql (numbered). */
+const appliedKeys = (cfg: Cfg) => withDb(cfg, async (sql) => styleOf(cfg) === "numbered"
+  ? new Set<string>((await sql`select tag from factory_ops.applied()`).map((r: any) => r.tag))
+  : new Set<string>((await sql`select hash from factory_ops.applied()`).map((r: any) => r.hash)));
+
+/** Nummerierte Migrationen auf main ab `from`, in Reihenfolge (Pfade direkt im Migrationsordner). */
+export function numberedOnMain(paths: string[], migDir: string, from: number): { tag: string; num: number }[] {
+  return paths
+    .filter((p) => p.startsWith(migDir + "/") && MIG_FILE.test(p.slice(migDir.length + 1)))
+    .map((p) => { const tag = p.slice(migDir.length + 1, -4); return { tag, num: Number(tag.match(/^\d+/)![0]) }; })
+    .filter((m) => m.num >= from)
+    .sort((a, b) => a.num - b.num || a.tag.localeCompare(b.tag));
+}
 const dryRun = (cfg: Cfg, text: string) => withDb(cfg, async (sql) => (await sql`select factory_ops.dry_run(${text}) as r`)[0].r as string);
 
 // ---------- Migrationen von main gegen TEST abgleichen ----------
@@ -297,16 +356,18 @@ export async function syncMigrations(ctx: Ctx, cfg: Cfg, repo: string): Promise<
     if (!blobCache.has(t.sha)) blobCache.set(t.sha, await ctx.gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/git/blobs/${t.sha}`]));
     return blobCache.get(t.sha)!;
   };
-  const journal: Journal = JSON.parse(await blob(`${migDir}/meta/_journal.json`));
-  const from = cfg.autoMerge?.trackedFrom ?? 38;
-  const entries = journal.entries.filter((e) => e.idx >= from).sort((a, b) => a.idx - b.idx);
-  const migs = [];
-  for (const e of entries) { const sql = await blob(`${migDir}/${e.tag}.sql`); migs.push({ ...e, sql, hash: sha256(sql) }); }
-  const have = await appliedHashes(cfg);
-  const missing = migs.filter((m) => !have.has(m.hash));
+  const numbered = styleOf(cfg) === "numbered";
+  const from = cfg.autoMerge?.trackedFrom ?? (numbered ? 1 : 38);
+  const entries: { tag: string; when: number }[] = numbered
+    ? numberedOnMain(tree.map((t) => t.path), migDir, from).map((m) => ({ tag: m.tag, when: 0 }))
+    : (JSON.parse(await blob(`${migDir}/meta/_journal.json`)) as Journal).entries.filter((e) => e.idx >= from).sort((a, b) => a.idx - b.idx);
+  const migs: { tag: string; when: number; sql: string; hash: string; key: string }[] = [];
+  for (const e of entries) { const sql = await blob(`${migDir}/${e.tag}.sql`); const hash = sha256(sql); migs.push({ ...e, sql, hash, key: numbered ? e.tag : hash }); }
+  const have = await appliedKeys(cfg);
+  const missing = migs.filter((m) => !have.has(m.key));
   if (!missing.length) { lastSynced.set(repo, mainSha); return { ok: true, applied: [] }; }
   const first = migs.indexOf(missing[0]);
-  if (migs.slice(first).some((m) => have.has(m.hash))) {
+  if (migs.slice(first).some((m) => have.has(m.key))) {
     const error = `Lücke: ${missing.map((m) => m.tag).join(", ")} fehlen auf TEST, spätere Migrationen sind aber schon ausgeführt. Bitte von Hand prüfen.`;
     pause(ctx, cfg, repo, error);
     return { ok: false, applied: [], error };
@@ -323,10 +384,10 @@ export async function syncMigrations(ctx: Ctx, cfg: Cfg, repo: string): Promise<
       return { ok: false, applied, error };
     }
   }
-  const after = await appliedHashes(cfg);
-  const still = missing.filter((m) => !after.has(m.hash));
+  const after = await appliedKeys(cfg);
+  const still = missing.filter((m) => !after.has(m.key));
   if (still.length) {
-    const error = `Gegenprobe fehlgeschlagen: ${still.map((m) => m.tag).join(", ")} nicht in drizzle.__drizzle_migrations.`;
+    const error = `Gegenprobe fehlgeschlagen: ${still.map((m) => m.tag).join(", ")} nicht in ${ledgerOf(cfg)}.`;
     pause(ctx, cfg, repo, error);
     return { ok: false, applied, error };
   }
@@ -347,6 +408,8 @@ async function latestModel(key: string, prefix: string): Promise<string> {
   return (modelCache = id);
 }
 
+const DEFAULT_REVIEW_CONTEXT = "eine Supabase/Postgres-Web-App (Mandanten, Rollen, Row Level Security)";
+
 async function securityReview(cfg: Cfg, title: string, reasons: string[], files: PrFile[], sqlByPath: Record<string, string>): Promise<{ verdict: "sicher" | "menschen"; why: string }> {
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) return { verdict: "menschen", why: "Kein API-Schlüssel für den Sicherheitsreview, deshalb an Menschen." };
@@ -355,9 +418,9 @@ async function securityReview(cfg: Cfg, title: string, reasons: string[], files:
   for (const f of files.filter((f) => !f.filename.endsWith(".sql") && f.patch)) material += `\n\n### Diff ${f.filename}\n\`\`\`diff\n${f.patch}\n\`\`\``;
   material = material.slice(0, 150_000);
   const system = [
-    "Du bist Sicherheitsprüfer für eine Supabase/Postgres-Web-App (Mandanten: Vereine, Rollen, Row Level Security).",
+    `Du bist Sicherheitsprüfer für ${cfg.autoMerge?.reviewContext ?? DEFAULT_REVIEW_CONTEXT}.`,
     "Ein automatischer Filter hat Stellen markiert, die Rechte oder Sicherheitsregeln berühren könnten. Entscheide, ob der PR ohne Menschen gemergt werden darf.",
-    "\"sicher\" nur, wenn du sicher bist, dass er keine bestehenden Rechte erweitert, keine Mandantentrennung aufweicht, keine Daten löscht oder unkontrolliert ändert und SECURITY-DEFINER-Funktionen Eingaben und Aufrufer korrekt prüfen (z. B. auth.uid(), Vereinszugehörigkeit, fester search_path).",
+    "\"sicher\" nur, wenn du sicher bist, dass er keine bestehenden Rechte erweitert, keine Mandantentrennung aufweicht, keine Daten löscht oder unkontrolliert ändert und SECURITY-DEFINER-Funktionen Eingaben und Aufrufer korrekt prüfen (z. B. auth.uid(), Zugehörigkeit zum Mandanten, fester search_path).",
     "Im Zweifel \"menschen\". Antworte nur mit JSON: {\"urteil\":\"sicher\"|\"menschen\",\"begruendung\":\"2-5 Sätze auf Deutsch\"}",
   ].join("\n");
   try {
@@ -438,7 +501,7 @@ export async function mergeQueue(ctx: Ctx, cfg: Cfg, repo: string, issues: Issue
       for (const f of files.filter((f) => f.filename.startsWith(migDir + "/") && f.filename.endsWith(".sql") && f.status === "added")) {
         sqlByPath[f.filename] = await ctx.gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${f.filename}?ref=${pr.headRefOid}`]);
       }
-      const c = classify(files, sqlByPath, migDir);
+      const c = classify(files, sqlByPath, migDir, cfg.autoMerge.humanPaths ?? []);
       st = { sha: pr.headRefOid, level: c.level, reasons: c.reasons };
       if (c.level === "gray") Object.assign(st, await securityReview(cfg, pr.title, c.reasons, files, sqlByPath));
       state[key] = st;
@@ -525,10 +588,11 @@ async function mergeOne(ctx: Ctx, cfg: Cfg, repo: string, issue: Issue, pr: { nu
     const snapPath = `${migDir}/meta/${tag.match(/^\d+/)![0]}_snapshot.json`;
     prMigs.push({ tag, sql: await git(["show", `HEAD:${p}`]), snapshot: await git(["show", `HEAD:${snapPath}`]).catch(() => null) });
   }
-  const prSnapPaths = status.filter((l) => l.startsWith("A\t")).map((l) => l.slice(2)).filter((p) => p.startsWith(`${migDir}/meta/`) && p.endsWith("_snapshot.json"));
-  const mainJournalText = await git(["show", `origin/main:${journalPath}`]);
-  const mainJournal: Journal = JSON.parse(mainJournalText);
-  const prJournal: Journal | null = await git(["show", `HEAD:${journalPath}`]).then((t) => JSON.parse(t), () => null);
+  const numbered = styleOf(cfg) === "numbered";
+  const prSnapPaths = numbered ? [] : status.filter((l) => l.startsWith("A\t")).map((l) => l.slice(2)).filter((p) => p.startsWith(`${migDir}/meta/`) && p.endsWith("_snapshot.json"));
+  const mainJournalText = numbered ? "" : await git(["show", `origin/main:${journalPath}`]);
+  const mainJournal: Journal = numbered ? { entries: [] } : JSON.parse(mainJournalText);
+  const prJournal: Journal | null = numbered ? null : await git(["show", `HEAD:${journalPath}`]).then((t) => JSON.parse(t), () => null);
 
   // main einholen
   const upToDate = await ok(["merge-base", "--is-ancestor", "origin/main", "HEAD"]);
@@ -552,10 +616,14 @@ async function mergeOne(ctx: Ctx, cfg: Cfg, repo: string, issue: Issue, pr: { nu
   }
 
   // Migrationsnummern hinter main setzen
-  const ren = renumber(mainJournal, prJournal, prMigs);
+  const mainTags = numbered
+    ? (await git(["ls-tree", "--name-only", "origin/main", `${migDir}/`])).split("\n").map((p) => p.trim().slice(migDir.length + 1))
+        .filter((f) => MIG_FILE.test(f)).map((f) => f.slice(0, -4))
+    : [];
+  const ren = numbered ? renumberNumbered(mainTags, prMigs) : renumber(mainJournal, prJournal, prMigs);
   if (merged || ren.changed) {
     const inMain = async (p: string) => ok(["cat-file", "-e", `origin/main:${p}`]);
-    for (const p of [...migPaths, ...prSnapPaths, journalPath]) {
+    for (const p of [...migPaths, ...prSnapPaths, ...(numbered ? [] : [journalPath])]) {
       if (await inMain(p)) await git(["checkout", "origin/main", "--", p]);
       else { await git(["rm", "-q", "-f", "--ignore-unmatch", "--", p]); rmSync(join(dir, p), { force: true }); }
     }
@@ -563,14 +631,14 @@ async function mergeOne(ctx: Ctx, cfg: Cfg, repo: string, issue: Issue, pr: { nu
       writeFileSync(join(dir, migDir, `${m.tag}.sql`), m.sql);
       if (m.snapshot) writeFileSync(join(dir, migDir, "meta", `${m.tag.match(/^\d+/)![0]}_snapshot.json`), m.snapshot);
     }
-    writeFileSync(join(dir, journalPath), JSON.stringify(ren.journal, null, 2) + (mainJournalText.endsWith("\n") ? "\n" : ""));
+    if ("journal" in ren) writeFileSync(join(dir, journalPath), JSON.stringify(ren.journal, null, 2) + (mainJournalText.endsWith("\n") ? "\n" : ""));
     await git(["add", "-A", "--", migDir]);
     const left = (await git(["diff", "--name-only", "--diff-filter=U"])).trim();
     if (left) {
       await git(["merge", "--abort"]).catch(() => {});
       return rework(ctx, cfg, repo, issue, `Merge-Konflikt in Migrationsdateien, die der PR nicht neu anlegt: ${left.split("\n").map((f) => `\`${f}\``).join(", ")}.`);
     }
-    const msg = merged ? `Merge main in ${branch}, Migrationen auf ${ren.migrations.map((m) => m.tag.slice(0, 4)).join(", ") || "-"}` : `Migrationen auf freie Nummern gesetzt: ${ren.migrations.map((m) => `${m.from} → ${m.tag}`).join(", ")}`;
+    const msg = merged ? `Merge main in ${branch}, Migrationen auf ${ren.migrations.map((m) => m.tag.match(/^\d+/)![0]).join(", ") || "-"}` : `Migrationen auf freie Nummern gesetzt: ${ren.migrations.map((m) => `${m.from} → ${m.tag}`).join(", ")}`;
     if (merged || (await git(["status", "--porcelain"])).trim()) await git(["commit", "-q", "--no-verify", "-m", msg]);
   }
 
@@ -629,7 +697,7 @@ async function mergeOne(ctx: Ctx, cfg: Cfg, repo: string, issue: Issue, pr: { nu
   if (sync.ok) {
     if (ren.migrations.length && !migrationPr) {
       await ctx.gh(["issue", "edit", String(issue.number), "-R", repo, "--add-label", "migriert"]).catch(() => {});
-      text += `- Auf TEST ausgeführt und gegengeprüft (drizzle.__drizzle_migrations), Label \`migriert\` gesetzt.\n`;
+      text += `- Auf TEST ausgeführt und gegengeprüft (${ledgerOf(cfg)}), Label \`migriert\` gesetzt.\n`;
     }
   } else {
     text += `\n**⛔ Migration auf TEST fehlgeschlagen, die Merge-Warteschlange ist angehalten.**\n\n\`\`\`\n${(sync.error ?? "").replace(/```/g, "'''")}\n\`\`\`\n\n_Bitte von Hand prüfen und danach auf dem Server \`rm ${pausedFile(cfg)}\` ausführen._`;

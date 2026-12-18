@@ -1,6 +1,8 @@
 # Merge-Warteschlange und Migrationen (autoMerge)
 
-Seit 18.12.2026 merged der Runner abgenommene PRs selbst und führt ihre Migrationen gegen TEST aus. Code: `runner/merge.ts`, Tests in `runner/main.test.ts`.
+Seit 18.12.2026 merged der Runner abgenommene PRs selbst und führt ihre Migrationen gegen TEST aus. Code: `runner/merge.ts`, Tests in `runner/main.test.ts` (`node --test runner/main.test.ts` im Job-Image).
+
+Dieser Fork (viacero) übernimmt den Stand aus `helloElevengreen/software-factory` und ergänzt nummerierte Supabase-Migrationen (`migrationStyle: "numbered"`), siehe unten.
 
 ## Ablauf je Durchlauf
 
@@ -35,3 +37,24 @@ Nicht im Repo der App und nicht nach LIVE übertragen. Angelegt über den Lovabl
 ```
 
 Ausschalten: `"enabled": false` (wird beim nächsten Durchlauf gelesen, kein Neustart nötig). Einzelnen PR ausnehmen: Label `kein-automerge`.
+
+## Nummerierte Supabase-Migrationen (`migrationStyle: "numbered"`, viacero CCF-App)
+
+- Migrationen liegen als `supabase/migrations/NNN_name.sql` ohne Journal und ohne Snapshots.
+- **Abgleich** über den Namen: `factory_ops.applied()` liefert die Namen (ohne `.sql`) aus `public._ccf_migrations`. Fehlende Migrationen ab `trackedFrom` (Standard 1) laufen in Reihenfolge der Nummer.
+- **Umnummerieren** beim Merge: neue Migrationen des PRs bekommen die Nummern hinter der höchsten auf main (Stellenzahl wie main, mindestens drei).
+- **Fingerabdruck** ignoriert die Nummer im Dateinamen, Freigaben bleiben beim Umnummerieren gültig.
+- **`humanPaths`**: zusätzliche Pfade, die immer eine Freigabe brauchen (viacero: `build/`, `deploy.py`, weil sie Live bedienen).
+- **INDEX.md**: Schlüssel sind beliebige IDs der Form `ABC-123` (FEAT-, BUG-, CCF- …).
+
+### Datenbankzugang viacero (TEST, selbst gehostetes Supabase, einmalig eingerichtet)
+
+Direkter Zugang statt Lovable-Umweg, Skript `factory_ops.sql` (liegt im Doku-Ordner von viacero, nicht im App-Repo, nie nach LIVE):
+
+- Schema `factory_ops` mit `applied()`, `apply_migration(tag, sql, hash, created_at)` und `dry_run(sql)`, alle `SECURITY DEFINER`, Eigentümer `postgres`. `apply_migration` prüft Name und `sha256(sql) = hash`, führt aus, trägt in `public._ccf_migrations` (Name mit `.sql`) und `factory_ops.migration_log` (Hash) ein.
+- Login-Rolle `factory_migrator` (`noinherit`, `connection limit 3`, `statement_timeout 120s`), darf nur diese drei Funktionen aufrufen.
+- Die Datenbank veröffentlicht keinen Port. `/etc/software-factory/testdb.env` (0600) enthält `TEST_DB_URL=postgresql://factory_migrator:…@supabase-db:5432/postgres?sslmode=disable` und `TEST_DB_CONTAINER=supabase-db`; der Runner ersetzt den Host bei jeder Verbindung durch die aktuelle IP des Containers (`docker inspect`). Agenten-Container erreichen das Supabase-Netz nicht und kennen das Passwort nicht.
+
+```json
+"autoMerge": { "enabled": true, "approvers": ["andreas86viacero"], "migrationStyle": "numbered", "migrationDir": "supabase/migrations", "trackedFrom": 1, "humanPaths": ["build/", "deploy.py"], "reviewContext": "eine Supabase/Postgres-Web-App für Treibhausgasbilanzen (Mandanten: Unternehmen mit Standorten, Rollen Berater, Unternehmens-Admin, Standort-Erfasser, Row Level Security)" }
+```

@@ -381,3 +381,55 @@ test("latestApproval und prFingerprint: Freigabe bleibt bei reinem Einholen von 
   assert.equal(prFingerprint(d("0068", "FEAT-1 Fertig", "neu", "@@ -9,2 +9,2 @@")), f1);
   assert.notEqual(prFingerprint(d("0066", "FEAT-1 Review", "anders", "@@ -1,2 +1,2 @@")), f1);
 });
+
+// ---------- Nummerierte Supabase-Migrationen (viacero CCF-App) ----------
+
+import { numberedOnMain, renumberNumbered, withHost } from "./merge.ts";
+
+test("numberedOnMain: nur Migrationsdateien direkt im Ordner, ab trackedFrom, nach Nummer", () => {
+  const paths = ["supabase/migrations/010_b.sql", "supabase/migrations/002_a.sql", "supabase/migrations/README.md",
+    "supabase/migrations/old/003_x.sql", "supabase/functions/x/index.ts", "supabase/migrations/011_transport.sql", "docs/001_x.sql"];
+  assert.deepEqual(numberedOnMain(paths, "supabase/migrations", 1).map((m) => m.tag), ["002_a", "010_b", "011_transport"]);
+  assert.deepEqual(numberedOnMain(paths, "supabase/migrations", 11).map((m) => m.tag), ["011_transport"]);
+});
+
+test("renumberNumbered: PR-Migrationen hinter die höchste Nummer von main, drei Stellen", () => {
+  const main = ["001_schema", "011_transport", "012_aufgaben"];
+  const r = renumberNumbered(main, [{ tag: "012_belege", sql: "b" }, { tag: "013_belege_rls", sql: "c" }]);
+  assert.deepEqual(r.migrations.map((m) => [m.from, m.tag, m.sql]), [["012_belege", "013_belege", "b"], ["013_belege_rls", "014_belege_rls", "c"]]);
+  assert.equal(r.changed, true);
+  const same = renumberNumbered(["001_schema", "011_transport"], [{ tag: "012_aufgaben", sql: "a" }]);
+  assert.equal(same.changed, false);
+  assert.equal(same.migrations[0].tag, "012_aufgaben");
+  // Nummern numerisch sortieren, nicht als Text (9 vor 10)
+  assert.deepEqual(renumberNumbered(["011_x"], [{ tag: "10_b", sql: "" }, { tag: "9_a", sql: "" }]).migrations.map((m) => m.tag), ["012_a", "013_b"]);
+});
+
+test("withHost: ersetzt nur den Host, Zugangsdaten und Datenbank bleiben", () => {
+  assert.equal(withHost("postgresql://factory_migrator:p%40ss@supabase-db:5432/postgres?sslmode=disable", "172.18.0.3"),
+    "postgresql://factory_migrator:p%40ss@172.18.0.3:5432/postgres?sslmode=disable");
+  assert.equal(withHost("postgres://u@db/postgres", "10.0.0.2"), "postgres://u@10.0.0.2/postgres");
+});
+
+test("classify (viacero): Live-Werkzeuge brauchen immer eine Freigabe, Migrationen unter supabase/migrations", () => {
+  const dir = "supabase/migrations";
+  const human = ["build/", "deploy.py"];
+  assert.equal(classify([{ filename: "site/src/App.tsx", status: "modified", patch: "+x" }], {}, dir, human).level, "safe");
+  assert.equal(classify([{ filename: "deploy.py", status: "modified", patch: "+x" }], {}, dir, human).level, "human");
+  assert.equal(classify([{ filename: "build/db.py", status: "modified", patch: "+x" }], {}, dir, human).level, "human");
+  assert.equal(classify([{ filename: "buildinfo.txt", status: "added", patch: "+x" }], {}, dir, human).level, "safe");
+  assert.equal(classify([{ filename: `${dir}/011_transport.sql`, status: "modified" }], {}, dir, human).level, "human");
+  const neu = `${dir}/012_aufgaben.sql`;
+  assert.equal(classify([{ filename: neu, status: "added" }], { [neu]: "create table public.tasks(id uuid primary key); alter table public.tasks enable row level security; create policy p on public.tasks for select using (true);" }, dir, human).level, "safe");
+  assert.equal(classify([{ filename: neu, status: "added" }], { [neu]: "delete from public.sites where name = 'x';" }, dir, human).level, "human");
+  assert.equal(classify([{ filename: neu, status: "added" }], { [neu]: "create or replace function public.f() returns void language sql security definer as $$ select 1 $$;" }, dir, human).level, "gray");
+});
+
+test("mergeIndex und prFingerprint (viacero): IDs CCF-X, Migrationsnummern mit drei Stellen", () => {
+  const base = "| ID | Feature | Status | Ordner |\n|---|---|---|---|\n| CCF-1 | A | Live | |\n| CCF-2 | B | Roadmap | |";
+  const ours = base.replace("| CCF-2 | B | Roadmap |", "| CCF-2 | B | In Review |");
+  const theirs = base + "\n| CCF-8 | C | Roadmap | |";
+  assert.equal(mergeIndex(base, ours, theirs), theirs.replace("| CCF-2 | B | Roadmap |", "| CCF-2 | B | In Review |"));
+  const d = (mig: string) => `diff --git a/supabase/migrations/${mig}_neu.sql b/supabase/migrations/${mig}_neu.sql\nnew file mode 100644\n--- /dev/null\n+++ b/supabase/migrations/${mig}_neu.sql\n@@ -0,0 +1 @@\n+create table t();\n`;
+  assert.equal(prFingerprint(d("012"), "supabase/migrations"), prFingerprint(d("014"), "supabase/migrations"));
+});

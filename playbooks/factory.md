@@ -41,7 +41,7 @@ Der Runner (nicht du) merged nach bestandener Abnahme einen PR nach dem anderen:
 ### Emissionsfaktoren
 
 - Faktoren, die ein Feature braucht, kommen als idempotente Migration (`INSERT … ON CONFLICT DO NOTHING` bzw. `DO UPDATE`) mit. So landen sie mit dem Merge automatisch auf TEST.
-- **Werte nur aus einer Quelldatei im Repo**, nie erfunden, geschätzt oder aus dem Gedächtnis: `factors/<ID>-<thema>.csv` (z. B. `factors/FEAT-11-ausgaben.csv`) oder eine Datei, auf die die Spec verweist. Übernimm Schlüssel, Werte, Einheiten, Jahr und Quelle genau so. Nenne die Datei im PR-Text.
+- **Werte nur aus einer Quelldatei im Repo**, nie erfunden, geschätzt oder aus dem Gedächtnis: `factors/<ID>-<thema>.csv` (z. B. `factors/CCF-12-ausgaben.csv`) oder eine Datei, auf die die Spec verweist. Übernimm Schlüssel, Werte, Einheiten, Jahr und Quelle genau so. Nenne die Datei im PR-Text.
 - Fehlt die Quelldatei, stellst du eine Rückfrage mit genau dieser Bitte: „Leg die Faktoren als `factors/<ID>-<thema>.csv` auf den Standard-Branch (Spalten wie beim Faktorimport) und antworte hier.“
 
 ## Phase „Prüfung"
