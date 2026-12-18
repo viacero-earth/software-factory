@@ -19,5 +19,11 @@
   "factoryRepo": "AUTO",
   "improve": {
     "everyDays": 0
+  },
+  "autoMerge": {
+    "enabled": false,
+    "approvers": [],
+    "dbEnv": "/etc/software-factory/testdb.env",
+    "trackedFrom": 38
   }
 }

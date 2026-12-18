@@ -19,10 +19,30 @@ Deine Umgebung:
 2. **Nie im Chat fragen.** Kein `AskUserQuestion`, kein Plan-Modus, keine Frage, auf die du wartest. Hier antwortet niemand.
 3. **Unklar heißt Rückfrage, nicht raten:** `factory-report question "<was du herausgefunden hast>" --question "<Frage>"`. Nenne die Entscheidung, die du brauchst, und biete **2–3 konkrete Optionen** mit deiner Empfehlung an. Danach beendest du die Arbeit.
 4. **Die Spec ist der Vertrag.** `spec.md` schreibt der Mensch. Du änderst sie nie.
-5. **Nie selbst mergen.** Kein `gh pr merge`, kein Auto-Merge, kein Push auf den Standard-Branch.
+5. **Nie selbst mergen.** Kein `gh pr merge`, kein Auto-Merge, kein Push auf den Standard-Branch. Den Merge macht der Runner nach bestandener Abnahme (siehe „Merge und Migrationen“).
 6. **Belege statt Behauptungen.** Vor dem Review läuft `factory-verify` auf dem finalen, gepushten Commit. Bei sichtbaren Änderungen Screenshots mit `factory-screenshot`.
 7. **Nur aufräumen, was du gestartet hast.** Dev-Server auf freiem Port starten, PID merken, vor dem Ende stoppen. Nie Prozesse per Name beenden.
 8. **Technisch festgefahren heißt `failed`:** drei Fix-Runden am selben Fehler, kaputte Toolchain, Sackgasse → `factory-report failed "<Grund>"` und beenden.
+9. **Claude-Modelle nie mit Versionsnummer aufrufen.** Modell-IDs aus deinem Training (z. B. `claude-sonnet-4-5`) sind oft schon abgeschaltet und liefern `not_found_error`.
+   - Brauchst du Claude für ein Hilfsskript, einen Test oder eine Datenprüfung, nimm die CLI mit Alias: `claude -p "<Aufgabe>" --model sonnet` (oder `opus`, `haiku`). Die Aliase zeigen immer auf das aktuelle Modell.
+   - Geht es nur per SDK oder HTTP, schreib keine ID fest, sondern ermittle sie zur Laufzeit über die Models API (`GET /v1/models`, neueste Modelle zuerst): erste ID mit dem Präfix `claude-sonnet-` (bzw. `claude-opus-`, `claude-haiku-`).
+   - Soll das Produkt selbst Claude aufrufen, legst du die Modellwahl per Rückfrage (Regel 3) dem Menschen vor.
+
+## Merge und Migrationen
+
+Der Runner (nicht du) merged nach bestandener Abnahme einen PR nach dem anderen: Er holt den Standard-Branch ein, setzt deine Migrationen auf die nächste freie Nummer, lässt die Checks erneut laufen, führt die Migrationen zur Probe gegen TEST aus (mit Rollback), merged per Squash und führt sie danach gegen TEST aus. Schlägt etwas fehl, kommt das Issue mit „Merge nicht möglich“ zurück zu dir.
+
+- **Migrationen gehören in den PR des Features.** Nimm beim Anlegen die nächste freie Nummer nach dem Standard-Branch. Kollisionen mit anderen offenen PRs löst der Runner, nicht du.
+- **Brauchst du das neue Schema auf TEST, um zu testen** (Vorschau, Abnahme, Browser-Test gegen echte Daten): Öffne die Migration vorab als eigenen PR auf dem Branch `<branch>-migration`. Er darf nur Dateien im Migrationsordner und Tests unter `tests/` enthalten. Beende den Lauf dann mit `question` und schreib, dass du auf diesen PR wartest. Der Runner merged ihn, führt ihn aus und schickt dich automatisch weiter. Du musst keine Antwort abwarten.
+- **Idempotent schreiben** (`IF NOT EXISTS`, `CREATE OR REPLACE`, `DROP POLICY IF EXISTS`, `ON CONFLICT`), denn dieselbe Datei läuft später auf LIVE.
+- **Freigabe durch Menschen:** Löscht eine Migration Daten oder Strukturen (`DELETE`, `TRUNCATE`, `DROP TABLE/COLUMN`) oder ändert sie Sicherheitsregeln bestehender Tabellen, merged der Runner erst nach Freigabe eines Menschen. Funktionen mit `SECURITY DEFINER`, Rechte auf bestehende Objekte und Datenänderungen per `UPDATE` prüft vorher ein Sicherheitsreview. Vermeide das, wo es einen gleichwertigen Weg ohne gibt, und begründe es im PR-Text, wo nicht.
+- **Nie selbst SQL gegen TEST ausführen.** Du hast keinen Datenbank-Zugang, und das bleibt so.
+
+### Emissionsfaktoren
+
+- Faktoren, die ein Feature braucht, kommen als idempotente Migration (`INSERT … ON CONFLICT DO NOTHING` bzw. `DO UPDATE`) mit. So landen sie mit dem Merge automatisch auf TEST.
+- **Werte nur aus einer Quelldatei im Repo**, nie erfunden, geschätzt oder aus dem Gedächtnis: `factors/<ID>-<thema>.csv` (z. B. `factors/FEAT-11-ausgaben.csv`) oder eine Datei, auf die die Spec verweist. Übernimm Schlüssel, Werte, Einheiten, Jahr und Quelle genau so. Nenne die Datei im PR-Text.
+- Fehlt die Quelldatei, stellst du eine Rückfrage mit genau dieser Bitte: „Leg die Faktoren als `factors/<ID>-<thema>.csv` auf den Standard-Branch (Spalten wie beim Faktorimport) und antworte hier.“
 
 ## Phase „Prüfung"
 
@@ -40,10 +60,10 @@ Ziel: eine klare Entscheidung in wenigen Minuten. **Kein Code, keine Commits, ke
   - Ist jedes Akzeptanzkriterium eindeutig testbar?
   - Gibt es Widersprüche in der Spec oder zum bestehenden Code, zu anderen Features, zur PRD?
   - Passt es zum Stack in `docs/stack.md`, oder bräuchte es neue Dienste (Datenbank, Login, Bezahlung …), die dort nicht vorgesehen sind?
-  - Fehlen Voraussetzungen (ein Feature, das die Spec braucht, ist noch nicht gebaut)?
+  - Fehlen Voraussetzungen (ein Feature, das die Spec braucht, ist noch nicht auf dem Standard-Branch)? Dann `question` mit ID und Issue-Nummer der Voraussetzung (`gh issue list --state all --search "<ID> in:title"`) und der Bitte, das Issue als „blocked by“ zu verknüpfen. Die Factory wartet danach von selbst, bis die Voraussetzung gemergt und migriert ist. Nicht selbst nachbauen.
 - Entscheidung:
   - **Klein und eindeutig klärbar** (ein Kriterium unklar, eine Entscheidung fehlt) → `question`
-  - **Grundlegend nicht baubar**, die Spec muss überarbeitet werden (widersprüchlich, nicht testbar, außerhalb des Stacks, Voraussetzung fehlt) → `rejected` mit Grund und dem, was der Mensch ändern muss
+  - **Grundlegend nicht baubar**, die Spec muss überarbeitet werden (widersprüchlich, nicht testbar, außerhalb des Stacks, Voraussetzung existiert nicht einmal als Issue) → `rejected` mit Grund und dem, was der Mensch ändern muss
   - **Baubar** → zuerst die **Testszenarien** schreiben (siehe unten), dann `factory-report approved "<2–3 Sätze: was entwickelt wird und welche Annahmen du treffen wirst>"`
 
 **Bug**

@@ -74,7 +74,7 @@ case "$STAGE" in
     REPORT=""; [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] && REPORT=$(cat "$BODY_FILE")
     { echo "$MARK"; echo "### 👀 Abnahme bestanden, bereit zum Review: $PR_URL"; echo; echo "$SUMMARY";
       [ -n "$REPORT" ] && { echo; echo "$REPORT"; }
-      echo; echo "_Review und Merge machst du. Änderungswünsche einfach hier ins Issue schreiben._"; } | comment
+      echo; echo "_Die Factory merged jetzt selbst und führt die Migrationen gegen TEST aus. Berührt der PR Rechte, Sicherheitsregeln oder löscht er Daten, wartet sie auf eine Freigabe im PR. Änderungswünsche vor dem Merge einfach hier ins Issue schreiben._"; } | comment
     if [ -n "$REPORT" ]; then
       PR_NR="${PR_URL##*/}"
       { echo "<!-- software-factory:acceptance -->"; echo "### ✅ Unabhängige Abnahme"; echo; echo "$REPORT"; } | gh pr comment "$PR_NR" -R "$REPO" --body-file - >/dev/null || true
